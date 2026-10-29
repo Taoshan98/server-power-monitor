@@ -149,7 +149,7 @@ impl MqttService {
             "value_template": "{{ value_json.today_cost }}",
             "unit_of_measurement": payload.currency,
             "device_class": "monetary",
-            "state_class": "total_increasing",
+            "state_class": "total",
             "device": device_info
         });
         self.publish_disc_sensor(&clean_host, "today_cost", &today_cost_config).await?;
@@ -162,7 +162,7 @@ impl MqttService {
             "value_template": "{{ value_json.alltime_cost }}",
             "unit_of_measurement": payload.currency,
             "device_class": "monetary",
-            "state_class": "total_increasing",
+            "state_class": "total",
             "device": device_info
         });
         self.publish_disc_sensor(&clean_host, "lifetime_cost", &lifetime_cost_config).await?;
