@@ -76,8 +76,8 @@ impl FleetClusterState {
         (total_w, total_kwh, active_count)
     }
 
-    pub fn prune_inactive_nodes(&mut self, now_ts: u64) {
-        self.nodes.retain(|_, node| now_ts.saturating_sub(node.last_seen) <= 30);
+    pub fn prune_inactive_nodes(&mut self, now_ts: u64, timeout_secs: u64) {
+        self.nodes.retain(|_, node| now_ts.saturating_sub(node.last_seen) <= timeout_secs);
     }
 }
 
@@ -124,6 +124,7 @@ impl P2PService {
         }
 
         let p2p_port = config.p2p_port;
+        let peer_timeout_secs = 120u64.max(config.sample_interval.saturating_mul(3) + 15);
 
         // TASK 1: Ricezione pacchetti UDP e auto-scoperta dinamica (PEX)
         let recv_socket = socket.clone();
@@ -168,7 +169,7 @@ impl P2PService {
                                             socket_addr: src_addr,
                                         },
                                     );
-                                    state.prune_inactive_nodes(now_ts);
+                                    state.prune_inactive_nodes(now_ts, peer_timeout_secs);
                                 }
                             }
                         }

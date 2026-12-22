@@ -1,6 +1,6 @@
 [package]
 name = "server-power-monitor"
-version = "0.2.0"
+version = "2.0.6"
 edition = "2021"
 authors = ["Taoshan"]
 description = "Real-time server power & telemetry monitoring tool written in Rust with Telegram, MQTT and Encrypted P2P Cluster Mesh"

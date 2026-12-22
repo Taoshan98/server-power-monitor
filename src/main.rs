@@ -40,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
     let is_test_report = args.iter().any(|arg| arg == "--test-report");
 
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("🔌 Server Power Monitor v0.2.0 (Rust Edition)");
+        println!("🔌 Server Power Monitor v2.0.6 (Rust Edition)");
         println!("Uso: server-power-monitor [OPZIONI]");
         println!("\nOpzioni:");
         println!("  --test-report    Invia immediatamente un report di test su Telegram ed esce.");
@@ -68,6 +68,9 @@ async fn main() -> anyhow::Result<()> {
     let mut last_state = LastState::load_or_init(&config.state_dir, &sensors);
     let mut current_date = Local::now().format("%Y-%m-%d").to_string();
     let mut daily_state = DailyState::load_or_create(&config.state_dir, &current_date, &sensors);
+    let mut historical_cache = state::HistoricalCache::load(&config.state_dir, &current_date, &sensors);
+    let mut last_state_save_ts: u64 = Local::now().timestamp() as u64;
+    let state_save_interval_secs: u64 = 60.max(config.sample_interval);
     let mut power_history = PowerHistory::new(35);
     let mut last_alert_ts: u64 = 0;
 
@@ -116,7 +119,9 @@ async fn main() -> anyhow::Result<()> {
     // 6. MAIN LOOP ASINCRONO
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
+                daily_state.save(&config.state_dir);
+                last_state.save(&config.state_dir);
                 print!("\x1b[?25h\x1b[2J\x1b[H");
                 let _ = std::io::stdout().flush();
                 println!("👋 Server Power Monitor arrestato.");
@@ -129,6 +134,9 @@ async fn main() -> anyhow::Result<()> {
 
                 // Rollover a mezzanotte
                 if now_date != current_date {
+                    daily_state.save(&config.state_dir);
+                    last_state.save(&config.state_dir);
+
                     let (day_j, _) = state::calculate_total_joules(&daily_state, &sensors);
                     let day_kwh = day_j / 3_600_000.0;
                     let day_cost = day_kwh * config.tariff_eur_kwh;
@@ -154,6 +162,8 @@ async fn main() -> anyhow::Result<()> {
 
                     current_date = now_date.clone();
                     daily_state = DailyState::load_or_create(&config.state_dir, &current_date, &sensors);
+                    historical_cache = state::HistoricalCache::load(&config.state_dir, &current_date, &sensors);
+                    last_state_save_ts = now_ts;
                 }
 
                 // Misurazione sensori
@@ -179,18 +189,20 @@ async fn main() -> anyhow::Result<()> {
 
                 power_history.push(total_watts);
 
-                daily_state.save(&config.state_dir);
-                last_state.save(&config.state_dir);
+                if now_ts.saturating_sub(last_state_save_ts) >= state_save_interval_secs {
+                    daily_state.save(&config.state_dir);
+                    last_state.save(&config.state_dir);
+                    last_state_save_ts = now_ts;
+                }
 
                 let (today_j, _) = state::calculate_total_joules(&daily_state, &sensors);
                 let today_kwh = today_j / 3_600_000.0;
                 let today_cost = today_kwh * config.tariff_eur_kwh;
 
-                let summary = state::compute_alltime_summary(
-                    &config.state_dir,
+                let summary = historical_cache.summary_with_today(
+                    &daily_state,
                     &sensors,
                     config.tariff_eur_kwh,
-                    Some(&daily_state),
                 );
 
                 // Pubblicazione MQTT (Home Assistant)
@@ -253,6 +265,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn maybe_send_scheduled_report(

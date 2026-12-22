@@ -89,7 +89,7 @@ pub struct DailyState {
 }
 
 impl DailyState {
-    pub fn load_or_create(state_dir: &Path, date_str: &str, sensors: &[SensorInfo]) -> Self {
+    pub fn load_readonly(state_dir: &Path, date_str: &str, sensors: &[SensorInfo]) -> Self {
         let filename = format!("today_{}.env", date_str);
         let today_file = state_dir.join(&filename);
         let mut state = DailyState {
@@ -123,7 +123,17 @@ impl DailyState {
             state.peak_watts.entry(sensor.id.clone()).or_insert(0.0);
         }
 
-        state.save(state_dir);
+        state
+    }
+
+    pub fn load_or_create(state_dir: &Path, date_str: &str, sensors: &[SensorInfo]) -> Self {
+        let filename = format!("today_{}.env", date_str);
+        let existed = state_dir.join(&filename).exists();
+        let state = Self::load_readonly(state_dir, date_str, sensors);
+
+        if !existed {
+            state.save(state_dir);
+        }
         state
     }
 
@@ -213,6 +223,83 @@ pub struct AllTimeSummary {
     pub first_date: String,
 }
 
+/// Cache in memoria dei totali storici dei giorni passati (evita I/O su disco ad ogni tick).
+#[derive(Debug, Clone)]
+pub struct HistoricalCache {
+    pub cached_for_date: String,
+    pub past_joules: f64,
+    pub past_days_count: usize,
+    pub first_date: String,
+}
+
+impl HistoricalCache {
+    pub fn load(state_dir: &Path, today_date_str: &str, sensors: &[SensorInfo]) -> Self {
+        let lifetime = LifetimeBase::load_or_create(state_dir, today_date_str);
+
+        let mut past_joules = lifetime.archived_joules;
+        let mut past_days_count = 0;
+        let mut first_date = lifetime.first_date;
+
+        if let Ok(entries) = fs::read_dir(state_dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                if file_name.starts_with("today_") && file_name.ends_with(".env") {
+                    let date_part = file_name
+                        .trim_start_matches("today_")
+                        .trim_end_matches(".env");
+
+                    if date_part == today_date_str {
+                        continue;
+                    }
+
+                    let daily_state = DailyState::load_readonly(state_dir, date_part, sensors);
+                    let (day_total_j, _) = calculate_total_joules(&daily_state, sensors);
+
+                    past_joules += day_total_j;
+                    past_days_count += 1;
+
+                    if first_date.is_empty() || date_part < first_date.as_str() {
+                        first_date = date_part.to_string();
+                    }
+                }
+            }
+        }
+
+        Self {
+            cached_for_date: today_date_str.to_string(),
+            past_joules,
+            past_days_count,
+            first_date,
+        }
+    }
+
+    pub fn summary_with_today(
+        &self,
+        today_state: &DailyState,
+        sensors: &[SensorInfo],
+        tariff_eur_kwh: f64,
+    ) -> AllTimeSummary {
+        let (today_j, _) = calculate_total_joules(today_state, sensors);
+        let total_joules = self.past_joules + today_j;
+        let days_count = self.past_days_count + 1;
+        let first_date = if self.first_date.is_empty() || today_state.date_str < self.first_date {
+            today_state.date_str.clone()
+        } else {
+            self.first_date.clone()
+        };
+
+        let total_kwh = total_joules / 3_600_000.0;
+        let total_cost = total_kwh * tariff_eur_kwh;
+
+        AllTimeSummary {
+            total_kwh,
+            total_cost,
+            days_count,
+            first_date,
+        }
+    }
+}
+
 /// Calcola i dati cumulativi storici tenendo conto di:
 /// 1. `lifetime_base.env` (totale dei file eventualmente archiviati/eliminati dalla retention)
 /// 2. Tutti i file `today_*.env` esistenti
@@ -242,10 +329,10 @@ pub fn compute_alltime_summary(
                     if live.date_str == date_part {
                         live.clone()
                     } else {
-                        DailyState::load_or_create(state_dir, &date_part, sensors)
+                        DailyState::load_readonly(state_dir, &date_part, sensors)
                     }
                 } else {
-                    DailyState::load_or_create(state_dir, &date_part, sensors)
+                    DailyState::load_readonly(state_dir, &date_part, sensors)
                 };
 
                 let (day_total_j, _) = calculate_total_joules(&daily_state, sensors);
@@ -323,7 +410,7 @@ pub fn apply_retention_policy(state_dir: &Path, retention_days: u32, sensors: &[
 
                 if let Ok(file_date) = NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
                     if file_date < cutoff_date {
-                        let old_daily = DailyState::load_or_create(state_dir, date_part, sensors);
+                        let old_daily = DailyState::load_readonly(state_dir, date_part, sensors);
                         let (j, _) = calculate_total_joules(&old_daily, sensors);
                         lifetime.archived_joules += j;
 
@@ -437,5 +524,93 @@ mod tests {
         let (total_j, has_psys) = calculate_total_joules(&daily, &sensors);
         assert!(has_psys);
         assert_eq!(total_j, 3600.0);
+    }
+
+    fn make_test_sensors() -> Vec<SensorInfo> {
+        vec![SensorInfo {
+            id: "rapl_package_0".to_string(),
+            raw_name: "package-0".to_string(),
+            friendly_name: "CPU Package".to_string(),
+            sensor_type: crate::sensors::SensorType::Rapl,
+            path: PathBuf::from("/"),
+            max_energy_range_uj: 0,
+        }]
+    }
+
+    #[test]
+    fn test_load_readonly_and_alltime_do_not_rewrite_history() {
+        let dir = std::env::temp_dir().join(format!(
+            "spm_test_ro_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let hist_path = dir.join("today_2026-01-01.env");
+        let original = "DATE=2026-01-01\nJ_rapl_package_0=3600000.000000\nPEAK_rapl_package_0=50.00\n";
+        fs::write(&hist_path, original).unwrap();
+        let mtime_before = fs::metadata(&hist_path).unwrap().modified().unwrap();
+
+        // Force a different second on filesystems with coarse timestamps
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let sensors = make_test_sensors();
+        let loaded = DailyState::load_readonly(&dir, "2026-01-01", &sensors);
+        assert_eq!(loaded.joules.get("rapl_package_0").copied(), Some(3_600_000.0));
+
+        let _ = compute_alltime_summary(&dir, &sensors, 0.30, None);
+        let _ = HistoricalCache::load(&dir, "2026-01-02", &sensors);
+
+        let mtime_after = fs::metadata(&hist_path).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after);
+        assert_eq!(fs::read_to_string(&hist_path).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_historical_cache_matches_compute_alltime_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "spm_test_cache_{}_{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sensors = make_test_sensors();
+        let today = Local::now().format("%Y-%m-%d").to_string();
+
+        // Seed lifetime base (0.5 kWh) and one historical day (1.0 kWh)
+        fs::write(
+            dir.join("lifetime_base.env"),
+            "ARCHIVED_JOULES=1800000.000000\nFIRST_SOFTWARE_DATE=2025-12-01\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("today_2026-01-01.env"),
+            "DATE=2026-01-01\nJ_rapl_package_0=3600000.000000\nPEAK_rapl_package_0=42.00\n",
+        )
+        .unwrap();
+
+        let mut live_today = DailyState::load_or_create(&dir, &today, &sensors);
+        live_today.add_sample("rapl_package_0", 900_000.0, 25.0); // 0.25 kWh
+        live_today.save(&dir);
+
+        let cache = HistoricalCache::load(&dir, &today, &sensors);
+        assert_eq!(cache.cached_for_date, today);
+        let from_cache = cache.summary_with_today(&live_today, &sensors, 0.40);
+        let from_scan = compute_alltime_summary(&dir, &sensors, 0.40, Some(&live_today));
+
+        assert!((from_cache.total_kwh - from_scan.total_kwh).abs() < 1e-9);
+        assert!((from_cache.total_kwh - 1.75).abs() < 1e-9);
+        assert!((from_cache.total_cost - from_scan.total_cost).abs() < 1e-9);
+        assert_eq!(from_cache.days_count, from_scan.days_count);
+        assert_eq!(from_cache.days_count, 2);
+        assert_eq!(from_cache.first_date, from_scan.first_date);
+        assert_eq!(from_cache.first_date, "2025-12-01");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
